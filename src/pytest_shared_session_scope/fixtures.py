@@ -42,14 +42,14 @@ def _send_last(generator: Generator[Any, CleanupToken | None, Any], token: Clean
         raise AssertionError(msg)
 
 
-def _get_tests_for_fixture(fixture, request: pytest.FixtureRequest) -> list[str]:
-    return list(
-        {
-            item.nodeid
-            for item in request.session.items
-            if fixture.__name__ in item.fixturenames  # type: ignore
-        }
-    )
+def _get_test_groups_by_param_name(fixture, request: pytest.FixtureRequest, param_name: str | None = None, key: Callable = _identity) -> dict[str, list[str]]:
+    test_groups = defaultdict(list)
+    for item in request.session.items:
+        if fixture.__name__ not in item.fixturenames:  # type: ignore
+            continue
+
+        test_groups[key(item.callspec.params[param_name] if param_name is not None else None)].append(item.nodeid)
+    return test_groups
 
 
 def _add_fixture_to_signature(func, fixture_names: Iterable[str]):
@@ -69,8 +69,14 @@ def _add_fixture_to_signature(func, fixture_names: Iterable[str]):
     return signature.replace(parameters=parameters)
 
 
+def default_key(*args, **kwargs) -> str:
+    return "singleton"
+
+
 def shared_session_scope_fixture(
     store: Store,
+    key: Callable = default_key,
+    param_name: str | None = None,
     parse: Callable = _identity,
     serialize: Callable = _identity,
     deserialize: Callable = _identity,
@@ -133,9 +139,10 @@ def shared_session_scope_fixture(
                     _send_last(res, CleanupToken.LAST)
                     return
 
-                tests_using_fixture = _get_tests_for_fixture(func, request)
+                tests_using_fixture = _get_test_groups_by_param_name(func, request, param_name, key)
 
-                store_identifier = f"{func.__module__}.{func.__qualname__}"
+                key_value = key(*args, **kwargs)
+                store_identifier = func.__module__ + "." + func.__qualname__ + "_" + key_value
                 metadata_identifier = store_identifier + "_metadata"
 
                 store_lock = store.lock(store_identifier, fixture_values)
@@ -154,7 +161,7 @@ def shared_session_scope_fixture(
                         with metadata_lock:
                             metadata_storage.write(
                                 metadata_identifier,
-                                json.dumps(tests_using_fixture),
+                                json.dumps(tests_using_fixture[key_value]),
                                 fixture_values,
                             )
 
@@ -181,7 +188,6 @@ def shared_session_scope_fixture(
                         json.dumps(list(tests_missing)),
                         fixture_values,
                     )
-
                 if is_last:
                     _send_last(res, CleanupToken.LAST)
                 else:
@@ -200,7 +206,7 @@ def shared_session_scope_fixture(
                 if not is_xdist_worker(request):  # Not running with xdist, early return
                     return parse(func(*args, **new_kwargs))
 
-                store_identifier = f"{func.__module__}.{func.__qualname__}"
+                store_identifier = f"{func.__module__}.{func.__qualname__}" + "_" + key(*args, **kwargs)
                 store_lock = store.lock(store_identifier, fixture_values)
 
                 with store_lock:
@@ -214,9 +220,10 @@ def shared_session_scope_fixture(
 
     return _inner
 
-
 def shared_session_scope_json(
     parse: Callable = _identity,
+    key: Callable = default_key,
+    param_name: str | None = None,
     serialize: Callable = _identity,
     deserialize: Callable = _identity,
     metadata_storage: Store[str] = FileStore(),
@@ -255,7 +262,7 @@ def shared_session_scope_json(
         **kwargs: Additional arguments to pass to the @pytest.fixture.
     """
     return shared_session_scope_fixture(
-        JsonStore(), parse, serialize, deserialize, metadata_storage, **kwargs
+        JsonStore(), key, param_name, parse, serialize, deserialize, metadata_storage, **kwargs
     )
 
 
